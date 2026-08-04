@@ -420,7 +420,7 @@ func (pg *PgConnection) dropTempIndex(ctx context.Context, schema string) error 
 	return err
 }
 
-// CleanupOrphanedReindexIndexes drops invalid indexes left behind by failed
+// CleanupOrphanedReindexIndexes drops indexes left behind by failed
 // REINDEX CONCURRENTLY runs. PostgreSQL appends _ccnew (transient rebuild)
 // or _ccold (original that couldn't be dropped) suffixes, with optional
 // numeric suffixes (_ccnew1, _ccold2, etc.) to keep names unique. These
@@ -435,7 +435,6 @@ func (pg *PgConnection) CleanupOrphanedReindexIndexes(ctx context.Context, schem
 	WHERE n.nspname = $1
 	  AND t.relname = $2
 	  AND c.relname ~ '_cc(new|old)([0-9]+)?$'
-	  AND NOT i.indisvalid
 	`
 	rows, err := pg.Conn.Query(ctx, qry, schema, table)
 	if err != nil {

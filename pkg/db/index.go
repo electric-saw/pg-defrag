@@ -50,6 +50,10 @@ type IndexBloatStats struct {
 func (pg *PgConnection) ReindexTable(ctx context.Context, schema, table string, force, noReindex bool) (bool, error) {
 	var isReindexed bool = true
 
+	if err := pg.CleanupOrphanedReindexIndexes(ctx, schema, table); err != nil {
+		pg.log.Warnf("failed to cleanup orphaned reindex indexes for %s.%s: %s, continuing anyway", schema, table, err)
+	}
+
 	indexDataList, err := pg.GetIndexList(ctx, schema, table)
 	if err != nil {
 		return false, fmt.Errorf("failed on get index data: %w", err)
@@ -182,6 +186,9 @@ func (pg *PgConnection) ReindexIndexConcurrently(ctx context.Context, index *Ind
 
 	_, err := pg.Conn.Exec(ctx, fmt.Sprintf("reindex index concurrently %s.%s", QuoteIdentifier(index.Schema), QuoteIdentifier(index.IndexName)))
 	if err != nil {
+		if cleanupErr := pg.CleanupOrphanedReindexIndexes(ctx, index.Schema, index.Table); cleanupErr != nil {
+			pg.log.Warnf("failed to cleanup orphaned reindex indexes after failed reindex concurrently of %s.%s: %s", index.Schema, index.IndexName, cleanupErr)
+		}
 		return fmt.Errorf("failed on reindex concurrently: %w", err)
 	}
 
@@ -411,6 +418,55 @@ func (pg *PgConnection) IndexExists(ctx context.Context, schema, index string) (
 func (pg *PgConnection) dropTempIndex(ctx context.Context, schema string) error {
 	_, err := pg.Conn.Exec(ctx, fmt.Sprintf("DROP INDEX CONCURRENTLY %s.%s;", schema, pg.getTempIndexName()))
 	return err
+}
+
+// CleanupOrphanedReindexIndexes drops invalid indexes left behind by failed
+// REINDEX CONCURRENTLY runs. PostgreSQL appends _ccnew (transient rebuild)
+// or _ccold (original that couldn't be dropped) suffixes, with optional
+// numeric suffixes (_ccnew1, _ccold2, etc.) to keep names unique. These
+// orphaned indexes cause deadlocks on subsequent reindex attempts.
+func (pg *PgConnection) CleanupOrphanedReindexIndexes(ctx context.Context, schema, table string) error {
+	qry := `
+	SELECT c.relname
+	FROM pg_catalog.pg_index i
+	JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+	JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+	JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+	WHERE n.nspname = $1
+	  AND t.relname = $2
+	  AND c.relname ~ '_cc(new|old)([0-9]+)?$'
+	  AND NOT i.indisvalid
+	`
+	rows, err := pg.Conn.Query(ctx, qry, schema, table)
+	if err != nil {
+		return fmt.Errorf("failed to query orphaned reindex indexes: %w", err)
+	}
+	defer rows.Close()
+
+	var dropped []string
+	for rows.Next() {
+		var indexName string
+		if err := rows.Scan(&indexName); err != nil {
+			return fmt.Errorf("failed to scan orphaned index name: %w", err)
+		}
+
+		dropQry := fmt.Sprintf("DROP INDEX CONCURRENTLY %s.%s;", QuoteIdentifier(schema), QuoteIdentifier(indexName))
+		pg.log.Warnf("dropping orphaned reindex index: %s.%s", schema, indexName)
+		if _, err := pg.Conn.Exec(ctx, dropQry); err != nil {
+			return fmt.Errorf("failed to drop orphaned reindex index %s.%s: %w", schema, indexName, err)
+		}
+		dropped = append(dropped, indexName)
+	}
+
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("error iterating orphaned reindex indexes: %w", err)
+	}
+
+	if len(dropped) > 0 {
+		pg.log.Infof("cleaned up %d orphaned reindex index(es) for table %s.%s: %v", len(dropped), schema, table, dropped)
+	}
+
+	return nil
 }
 
 func (pg *PgConnection) getAlterIndexQuery(index *IndexDefinition) string {

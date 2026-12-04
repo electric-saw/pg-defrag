@@ -435,6 +435,7 @@ func (pg *PgConnection) CleanupOrphanedReindexIndexes(ctx context.Context, schem
 	WHERE n.nspname = $1
 	  AND t.relname = $2
 	  AND c.relname ~ '_cc(new|old)([0-9]+)?$'
+	  AND NOT i.indisvalid
 	`
 	rows, err := pg.Conn.Query(ctx, qry, schema, table)
 	if err != nil {

@@ -437,29 +437,19 @@ func (pg *PgConnection) CleanupOrphanedReindexIndexes(ctx context.Context, schem
 	  AND c.relname ~ '_cc(new|old)([0-9]+)?$'
 	  AND NOT i.indisvalid
 	`
-	rows, err := pg.Conn.Query(ctx, qry, schema, table)
-	if err != nil {
+	var orphans []string
+	if err := pgxscan.Select(ctx, pg.Conn, &orphans, qry, schema, table); err != nil {
 		return fmt.Errorf("failed to query orphaned reindex indexes: %w", err)
 	}
-	defer rows.Close()
 
 	var dropped []string
-	for rows.Next() {
-		var indexName string
-		if err := rows.Scan(&indexName); err != nil {
-			return fmt.Errorf("failed to scan orphaned index name: %w", err)
-		}
-
+	for _, indexName := range orphans {
 		dropQry := fmt.Sprintf("DROP INDEX CONCURRENTLY %s.%s;", QuoteIdentifier(schema), QuoteIdentifier(indexName))
 		pg.log.Warnf("dropping orphaned reindex index: %s.%s", schema, indexName)
 		if _, err := pg.Conn.Exec(ctx, dropQry); err != nil {
 			return fmt.Errorf("failed to drop orphaned reindex index %s.%s: %w", schema, indexName, err)
 		}
 		dropped = append(dropped, indexName)
-	}
-
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("error iterating orphaned reindex indexes: %w", err)
 	}
 
 	if len(dropped) > 0 {
